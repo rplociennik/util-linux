@@ -35,6 +35,9 @@
 #include <netdb.h>
 #include <sys/utsname.h>
 #include <syslog.h>
+#ifdef USE_NETLINK
+# include <assert.h>
+#endif
 
 #include "strutils.h"
 #include "all-io.h"
@@ -137,7 +140,7 @@
 static int inotify_fd = AGETTY_RELOAD_FDNONE;
 #endif
 #ifdef USE_NETLINK
-static uint32_t netlink_groups;
+static bool netlink_needed = false;
 #endif
 
 struct issue {
@@ -328,10 +331,16 @@ static void check_username (const char* nm);
 static void login_options_to_argv(char *argv[], int *argc, char *str, char *username);
 static void reload_agettys(void);
 static void print_issue_file(struct issue *ie, struct options *op, struct termios *tp);
+static void load_issue_file(struct issue *ie, struct options *op, struct termios *tp);
 static void eval_issue_file(struct issue *ie, struct options *op, struct termios *tp);
 static void show_issue(struct options *op);
 static void load_credentials(struct options *op);
 
+#ifdef USE_NETLINK
+static bool netlink_init(struct issue *ie);
+static void netlink_deinit(struct issue *ie);
+static inline bool netlink_is_inited(const struct issue *ie);
+#endif /* USE_NETLINK */
 
 /* Fake hostname for ut_host specified on command line. */
 static char *fakehost;
@@ -1602,6 +1611,55 @@ done:
 	return ret;
 }
 
+#ifdef USE_NETLINK
+
+static bool netlink_init(struct issue *ie)
+{
+	bool success = false;
+
+	do {
+		ul_nl_init(&(ie->nl));
+
+		/* In case of any error, the addrq list is just empty, and we can use
+		 * the code without any error checking. */
+		if ((ul_netaddrq_init(&(ie->nl), NULL, NULL, (void *)ie)))
+			break;
+
+		if (ul_nl_open(&(ie->nl),
+			       RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR))
+			break;
+
+		if (ul_nl_request_dump(&(ie->nl), RTM_GETADDR))
+			break;
+
+		if (ul_nl_process(&(ie->nl), UL_NL_SYNC, UL_NL_LOOP) != UL_NL_DONE)
+			break;
+
+		success = true;
+	} while(false);
+
+	if (!success)
+		netlink_deinit(ie);
+
+	return success;
+}
+
+static void netlink_deinit(struct issue *ie)
+{
+	if (!netlink_is_inited(ie))
+		return;
+
+	ul_nl_close(&(ie->nl));
+	ie->nl.fd = -1;
+}
+
+static inline bool netlink_is_inited(const struct issue *ie)
+{
+	return ie->nl.fd >= 0;
+}
+
+#endif /* USE_NETLINK */
+
 #ifdef AGETTY_RELOAD
 static int wait_for_term_input(struct issue *ie, int fd)
 {
@@ -1873,48 +1931,10 @@ static void print_issue_file(struct issue *ie,
 #endif
 }
 
-static void eval_issue_file(struct issue *ie,
+static void load_issue_file(struct issue *ie,
 			    struct options *op,
 			    struct termios *tp)
 {
-	if (!(op->flags & F_ISSUE))
-		goto done;
-
-#ifdef USE_NETLINK
-/* TODO:
- * Two pass processing for eval_issue_file()
- * Implement pass 1: Just evaluate list of netlink_groups (IP protocols) and
- * interfaces to monitor.
- * That is why again label is here: netlink_groups will be re-evaluated and
- * dump will be performed again.
- */
-	/* netlink_groups = 0; */
-	netlink_groups = RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR;
-
-	/* Already initialized? */
-	if (ie->nl.fd >= 0)
-		goto skip;
-	/* Prepare netlink. */
-	ul_nl_init(&(ie->nl));
-	if ((ul_netaddrq_init(&(ie->nl), NULL, NULL, (void *)ie)))
-		goto skip;
-
-	/* Open netlink and create address list. */
-	if (ul_nl_open(&(ie->nl),
-		       RTMGRP_LINK | netlink_groups))
-		goto skip;
-	if (ul_nl_request_dump(&(ie->nl), RTM_GETADDR))
-		goto error;
-	if (ul_nl_process(&(ie->nl), UL_NL_SYNC, UL_NL_LOOP) != UL_NL_DONE)
-		goto error;
-	goto skip;
-error:
-	/* In case of any error, the addrq list is just empty, and we can use
-	 * the code without any error checking. */
-	ul_nl_close(&(ie->nl));
-	ie->nl.fd = -1;
-skip:
-#endif /* USE_NETLINK */
 	/*
 	 * The custom issue file or directory list specified by:
 	 *   agetty --issue-file <path[:path]...>
@@ -1938,40 +1958,78 @@ skip:
 				issuefile_read(ie, file, op, tp);
 		}
 		free(list);
-		goto done;
-	}
-
+	} else {
 #ifdef ISSUEDIR_SUPPORT
-	struct list_head file_list;
-	struct list_head *current = NULL;
-	char *name = NULL;
+		struct list_head file_list;
+		struct list_head *current = NULL;
+		char *name = NULL;
 
-	/* Reading all issue files and concatenating all contents to one content.
-	 * The ordering rules are defineded in:
-	 * https://github.com/uapi-group/specifications/blob/main/specs/configuration_files_specification.md
-	 *
-	 * Note that _PATH_RUNSTATEDIR (/run) is always read by ul_configs_file_list().
-	 */
-	ul_configs_file_list(&file_list,
-			     NULL,
-			     _PATH_SYSCONFDIR,
-			     _PATH_RUNSTATEDIR,
-			     _PATH_SYSCONFSTATICDIR,
-			     "issue",
-			     ISSUEDIR_EXT);
+		/* Reading all issue files and concatenating all contents to one content.
+		 * The ordering rules are defineded in:
+		 * https://github.com/uapi-group/specifications/blob/main/specs/configuration_files_specification.md
+		 *
+		 * Note that _PATH_RUNSTATEDIR (/run) is always read by ul_configs_file_list().
+		 */
+		ul_configs_file_list(&file_list,
+				     NULL,
+				     _PATH_SYSCONFDIR,
+				     _PATH_RUNSTATEDIR,
+				     _PATH_SYSCONFSTATICDIR,
+				     "issue",
+				     ISSUEDIR_EXT);
 
-	while (ul_configs_next_filename(&file_list, &current, &name) == 0) {
-		issuefile_read(ie, name, op, tp);
+		while (ul_configs_next_filename(&file_list, &current, &name) == 0) {
+			issuefile_read(ie, name, op, tp);
+		}
+
+		ul_configs_free_list(&file_list);
+#endif
 	}
 
-	ul_configs_free_list(&file_list);
-#endif
-
-done:
 	if (ie->output) {
 		fclose(ie->output);
 		ie->output = NULL;
 	}
+}
+
+static void eval_issue_file(struct issue *ie,
+			    struct options *op,
+			    struct termios *tp)
+{
+	if (!(op->flags & F_ISSUE))
+		return;
+
+#ifdef USE_NETLINK
+	static bool netlink_init_ever_attempted = false;
+	bool netlink_init_attempted = false;
+
+	if (!netlink_init_ever_attempted) {
+		netlink_init_ever_attempted = true;
+		netlink_init_attempted = true;
+
+		netlink_init(ie);
+	}
+
+	/* Let load_issue_file() determine netlink_needed */
+	netlink_needed = false;
+#endif /* USE_NETLINK */
+
+	load_issue_file(ie, op, tp);
+
+#ifdef USE_NETLINK
+	if (netlink_needed != netlink_is_inited(ie)) {
+		if (!netlink_needed)
+			netlink_deinit(ie);
+		else {
+			assert(!netlink_is_inited(ie));
+
+			if (!netlink_init_attempted) {
+				if (netlink_init(ie))
+					load_issue_file(ie, op, tp);
+			}
+		}
+	}
+#endif /* USE_NETLINK */
 }
 
 /* This is --show-issue backend, executed by normal user on the current
@@ -2932,6 +2990,8 @@ static void output_special_char(struct issue *ie,
 	case '4':
 	case '6':
 	{
+		netlink_needed = true;
+
 		char iface[IF_NAMESIZE];
 		uint8_t ifa_family = c == '4' ? AF_INET : AF_INET6;
 
@@ -2940,15 +3000,12 @@ static void output_special_char(struct issue *ie,
 		else
 			print_addrq_bestofall(ie, ifa_family);
 
-		/* TODO: Move to pass 1 */
-		if (c == '4')
-			netlink_groups |= RTMGRP_IPV4_IFADDR;
-		else
-			netlink_groups |= RTMGRP_IPV6_IFADDR;
 		break;
 	}
 	case 'a':
 	{
+		netlink_needed = true;
+
 		struct list_head *li;
 		struct ul_netaddrq_iface *ifaceq;
 
@@ -2962,6 +3019,8 @@ static void output_special_char(struct issue *ie,
 	break;
 	case 'A':
 	{
+		netlink_needed = true;
+
 		struct list_head *li;
 		struct ul_netaddrq_iface *ifaceq;
 
