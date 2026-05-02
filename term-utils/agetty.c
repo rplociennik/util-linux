@@ -1697,7 +1697,7 @@ static int wait_for_term_input(struct issue *ie, int fd)
 		}
 
 #ifdef USE_NETLINK
-		if (ie->nl.fd >= 0) {
+		if (netlink_is_inited(ie)) {
 			FD_SET(ie->nl.fd, &rfds);
 			nfds = max(nfds, ie->nl.fd);
 		}
@@ -1712,7 +1712,7 @@ static int wait_for_term_input(struct issue *ie, int fd)
 		}
 
 #ifdef USE_NETLINK
-		if (ie->nl.fd >= 0 && FD_ISSET(ie->nl.fd, &rfds)) {
+		if (netlink_is_inited(ie) && FD_ISSET(ie->nl.fd, &rfds)) {
 			int rc;
 
 			/* We are looping until it returns UL_NL_WOULDBLOCK.
